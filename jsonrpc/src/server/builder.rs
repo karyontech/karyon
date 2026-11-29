@@ -27,7 +27,7 @@ use crate::{
 #[cfg(feature = "http")]
 use super::HttpConfig;
 use super::{
-    DEFAULT_ACCEPT_BACKOFF_BASE, DEFAULT_ACCEPT_BACKOFF_MAX, DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_ACCEPT_BACKOFF_BASE_MS, DEFAULT_ACCEPT_BACKOFF_MAX_MS, DEFAULT_MAX_CONCURRENT_REQUESTS,
     Server, ServerConfig, ServerRef,
 };
 
@@ -67,6 +67,8 @@ pub struct ServerBuilder<B, W = JsonCodec> {
     byte_codec: B,
     ws_codec: W,
     executor: Option<Executor>,
+    accept_backoff_base: Duration,
+    accept_backoff_max: Duration,
 }
 
 impl<B, W> ServerBuilder<B, W>
@@ -197,7 +199,8 @@ where
 
     /// Set the maximum number of concurrent in-flight requests per message
     /// connection. The reader waits for a free slot before reading the next
-    /// request. Defaults to 64.
+    /// request. Applies to TCP, TLS, Unix, WebSocket, and custom transport
+    /// connections only, not QUIC or HTTP. Defaults to 64.
     ///
     /// If set to `0`, [`Self::build`] returns [`Error::InvalidState`].
     pub fn max_concurrent_requests(mut self, max: usize) -> Self {
@@ -210,7 +213,7 @@ where
     /// [`Self::build`] returns [`Error::InvalidState`] if the delay is less
     /// than 1 ms, exceeds `u64::MAX` ms, or exceeds `accept_backoff_max`.
     pub fn accept_backoff_base(mut self, delay: Duration) -> Self {
-        self.config.accept_backoff_base = delay;
+        self.accept_backoff_base = delay;
         self
     }
 
@@ -219,7 +222,7 @@ where
     /// [`Self::build`] returns [`Error::InvalidState`] if the delay exceeds
     /// `u64::MAX` ms or is smaller than `accept_backoff_base`.
     pub fn accept_backoff_max(mut self, delay: Duration) -> Self {
-        self.config.accept_backoff_max = delay;
+        self.accept_backoff_max = delay;
         self
     }
 
@@ -242,30 +245,33 @@ where
             byte_codec: self.byte_codec,
             ws_codec,
             executor: self.executor,
+            accept_backoff_base: self.accept_backoff_base,
+            accept_backoff_max: self.accept_backoff_max,
         }
     }
 
     /// Build the server.
-    pub async fn build(self) -> Result<ServerRef> {
+    pub async fn build(mut self) -> Result<ServerRef> {
         if self.config.max_concurrent_requests == 0 {
             return Err(Error::InvalidState(
                 "max_concurrent_requests must be greater than 0".into(),
             ));
         }
 
-        let base_ms =
-            duration_to_backoff_ms("accept_backoff_base", self.config.accept_backoff_base)?;
+        let base_ms = duration_to_backoff_ms("accept_backoff_base", self.accept_backoff_base)?;
         if base_ms == 0 {
             return Err(Error::InvalidState(
                 "accept_backoff_base must be at least 1 ms".into(),
             ));
         }
-        let max_ms = duration_to_backoff_ms("accept_backoff_max", self.config.accept_backoff_max)?;
+        let max_ms = duration_to_backoff_ms("accept_backoff_max", self.accept_backoff_max)?;
         if base_ms > max_ms {
             return Err(Error::InvalidState(format!(
                 "accept_backoff_base ({base_ms} ms) cannot exceed accept_backoff_max ({max_ms} ms)"
             )));
         }
+        self.config.accept_backoff_base_ms = base_ms;
+        self.config.accept_backoff_max_ms = max_ms;
 
         for name in self.config.methods.keys() {
             if let Some((service, method)) = name.split_once('.')
@@ -310,12 +316,14 @@ impl<B: JsonRpcCodec> ServerBuilder<B, JsonCodec> {
                 #[cfg(any(feature = "tls", feature = "ws"))]
                 handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
                 max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
-                accept_backoff_base: DEFAULT_ACCEPT_BACKOFF_BASE,
-                accept_backoff_max: DEFAULT_ACCEPT_BACKOFF_MAX,
+                accept_backoff_base_ms: DEFAULT_ACCEPT_BACKOFF_BASE_MS,
+                accept_backoff_max_ms: DEFAULT_ACCEPT_BACKOFF_MAX_MS,
             },
             byte_codec: codec,
             ws_codec: JsonCodec::default(),
             executor: None,
+            accept_backoff_base: Duration::from_millis(DEFAULT_ACCEPT_BACKOFF_BASE_MS),
+            accept_backoff_max: Duration::from_millis(DEFAULT_ACCEPT_BACKOFF_MAX_MS),
         })
     }
 }

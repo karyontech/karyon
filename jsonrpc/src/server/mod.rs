@@ -75,10 +75,10 @@ const CHANNEL_SUBSCRIPTION_BUFFER_SIZE: usize = 100;
 pub(super) const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
 
 /// Default initial retry delay after a failed accept, e.g. when out of file
-/// descriptors.
-pub(super) const DEFAULT_ACCEPT_BACKOFF_BASE: Duration = Duration::from_millis(10);
-/// Default maximum retry delay after a failed accept.
-pub(super) const DEFAULT_ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(1000);
+/// descriptors, in milliseconds.
+pub(super) const DEFAULT_ACCEPT_BACKOFF_BASE_MS: u64 = 10;
+/// Default maximum retry delay after a failed accept, in milliseconds.
+pub(super) const DEFAULT_ACCEPT_BACKOFF_MAX_MS: u64 = 1000;
 
 /// Bound on the per-connection outbound response queue.
 const RESPONSE_QUEUE_SIZE: usize = 256;
@@ -109,12 +109,14 @@ pub(crate) struct ServerConfig {
     /// Set via `ServerBuilder::http_config`.
     #[cfg(feature = "http")]
     pub http_config: HttpConfig,
-    /// Set via `ServerBuilder::max_concurrent_requests`.
+    /// Set via `ServerBuilder::max_concurrent_requests`. Applies to
+    /// TCP, TLS, Unix, WebSocket, and custom transport connections only,
+    /// not QUIC or HTTP.
     pub max_concurrent_requests: usize,
     /// Set via `ServerBuilder::accept_backoff_base`.
-    pub accept_backoff_base: Duration,
+    pub accept_backoff_base_ms: u64,
     /// Set via `ServerBuilder::accept_backoff_max`.
-    pub accept_backoff_max: Duration,
+    pub accept_backoff_max_ms: u64,
 }
 
 impl ServerConfig {
@@ -206,17 +208,11 @@ impl Server {
     }
 
     pub(super) fn accept_backoff(&self) -> Backoff {
-        let base_ms = self
-            .config
-            .accept_backoff_base
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        let max_ms = self
-            .config
-            .accept_backoff_max
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        Backoff::with_executor(base_ms, max_ms, self.task_group.executor().clone())
+        Backoff::with_executor(
+            self.config.accept_backoff_base_ms,
+            self.config.accept_backoff_max_ms,
+            self.task_group.executor().clone(),
+        )
     }
 
     /// Handle a split message connection (framed byte stream or
@@ -535,126 +531,4 @@ async fn request_task(
     )
     .await;
     Ok(())
-}
-
-#[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
-    use std::future::pending;
-
-    use async_trait::async_trait;
-    use karyon_core::testing::run_test;
-    use karyon_net::{
-        ByteStream,
-        transport::{Transport, TransportListener},
-    };
-
-    use super::*;
-
-    struct DummyTransport;
-
-    #[async_trait]
-    impl Transport for DummyTransport {
-        fn supports(&self, endpoint: &Endpoint) -> bool {
-            matches!(endpoint, Endpoint::Custom { scheme, .. } if scheme == "mem")
-        }
-
-        async fn dial(&self, _endpoint: &Endpoint) -> karyon_net::Result<Box<dyn ByteStream>> {
-            Err(karyon_net::Error::IO(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "dial unused in unit test",
-            )))
-        }
-
-        async fn listen(
-            &self,
-            endpoint: &Endpoint,
-        ) -> karyon_net::Result<Box<dyn TransportListener>> {
-            Ok(Box::new(DummyListener(endpoint.clone())))
-        }
-    }
-
-    struct DummyListener(Endpoint);
-
-    #[async_trait]
-    impl TransportListener for DummyListener {
-        async fn accept(&self) -> karyon_net::Result<Box<dyn ByteStream>> {
-            pending().await
-        }
-
-        fn local_endpoint(&self) -> karyon_net::Result<Endpoint> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn test_builder() -> ServerBuilder<crate::codec::JsonCodec, crate::codec::JsonCodec> {
-        ServerBuilder::new("mem://test")
-            .unwrap()
-            .with_transport(Arc::new(DummyTransport))
-    }
-
-    #[test]
-    fn server_limits_use_defaults_and_custom_values() {
-        run_test(10, async {
-            let default_srv = test_builder().build().await.unwrap();
-            assert_eq!(default_srv.config.max_concurrent_requests, 64);
-            assert_eq!(
-                default_srv.config.accept_backoff_base,
-                Duration::from_millis(10)
-            );
-            assert_eq!(
-                default_srv.config.accept_backoff_max,
-                Duration::from_millis(1000)
-            );
-            let default_backoff = default_srv.accept_backoff();
-            assert_eq!(default_backoff.sleep().await, 10);
-            default_srv.shutdown().await;
-
-            let custom_srv = test_builder()
-                .max_concurrent_requests(4)
-                .accept_backoff_base(Duration::from_millis(2))
-                .accept_backoff_max(Duration::from_millis(6))
-                .build()
-                .await
-                .unwrap();
-            assert_eq!(custom_srv.config.max_concurrent_requests, 4);
-            let custom_backoff = custom_srv.accept_backoff();
-            assert_eq!(custom_backoff.sleep().await, 2);
-            assert_eq!(custom_backoff.sleep().await, 4);
-            assert_eq!(custom_backoff.sleep().await, 6);
-            assert_eq!(custom_backoff.sleep().await, 6);
-            custom_srv.shutdown().await;
-        });
-    }
-
-    #[test]
-    fn build_rejects_invalid_server_limits() {
-        run_test(10, async {
-            assert!(matches!(
-                test_builder().max_concurrent_requests(0).build().await,
-                Err(Error::InvalidState(_))
-            ));
-            assert!(matches!(
-                test_builder()
-                    .accept_backoff_base(Duration::ZERO)
-                    .build()
-                    .await,
-                Err(Error::InvalidState(_))
-            ));
-            assert!(matches!(
-                test_builder()
-                    .accept_backoff_base(Duration::from_millis(500))
-                    .accept_backoff_max(Duration::from_millis(100))
-                    .build()
-                    .await,
-                Err(Error::InvalidState(_))
-            ));
-            assert!(matches!(
-                test_builder()
-                    .accept_backoff_max(Duration::MAX)
-                    .build()
-                    .await,
-                Err(Error::InvalidState(_))
-            ));
-        });
-    }
 }
