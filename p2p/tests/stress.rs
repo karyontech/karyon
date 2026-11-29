@@ -61,14 +61,19 @@ fn quic(port: u16) -> Endpoint {
     format!("quic://127.0.0.1:{port}").parse().unwrap()
 }
 
-/// `n` distinct free ports: all are held until the last one is taken.
+/// First port `free_ports` tries. Below the OS ephemeral range (32768+ on
+/// Linux, 49152+ on macOS and Windows), so outgoing connections never take
+/// a port picked here before its node listens on it.
+const FIXED_PORTS_START: u16 = 20000;
+
+/// `n` distinct free ports below the ephemeral range.
 fn free_ports(n: usize) -> Vec<u16> {
-    let held: Vec<TcpListener> = (0..n)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+    let ports: Vec<u16> = (FIXED_PORTS_START..u16::MAX)
+        .filter(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        .take(n)
         .collect();
-    held.iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect()
+    assert_eq!(ports.len(), n, "not enough free ports");
+    ports
 }
 
 /// A running node with a `Probe`.
