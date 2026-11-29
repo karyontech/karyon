@@ -259,6 +259,7 @@ Server:
 - `handshake_timeout`: drop a client that does not finish the TLS or WebSocket handshake in time.
   Defaults to 10 seconds.
 - `max_concurrent_requests`: maximum concurrent in-flight requests per message connection.
+  Applies to TCP, TLS, Unix, WebSocket, and custom transport connections only, not QUIC or HTTP.
   Defaults to 64.
 - `accept_backoff_base`: initial retry delay after a failed accept. Defaults to 10 ms.
 - `accept_backoff_max`: maximum retry delay after a failed accept. Defaults to 1000 ms.
