@@ -1,7 +1,7 @@
 [package]
 name = "karyon_eventemitter"
 description = "A lightweight, typed async event emitter (pub/sub) for Rust that works with any async runtime."
-version = "1.0.6"
+version = "1.0.7"
 edition.workspace = true
 homepage.workspace = true
 repository.workspace = true

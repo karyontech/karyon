@@ -1,5 +1,25 @@
 # Changelog
 
+## karyon_jsonrpc 1.5.1, karyon_p2p 2.1.3, karyon_kademlia 0.4.4, karyon_eventemitter 1.0.7
+
+### Fixed
+
+- **Client timeout on QUIC and HTTP/3** (`karyon_jsonrpc`): the client
+  `timeout` now applies to `call` and `subscribe` over QUIC, and to
+  `subscribe` over HTTP/3.
+- **Calls after `Client::stop`** (`karyon_jsonrpc`): `call`, `subscribe`
+  and `unsubscribe` return `Error::ClientDisconnected` after `stop()`.
+  HTTP calls used to still reach the server.
+- **Ping messages with trailing bytes** (`karyon_p2p`): the ping protocol
+  rejects them with `Error::InvalidMsg`.
+
+### Changed
+
+- **chrono dropped** (`karyon_p2p`, `karyon_kademlia`,
+  `karyon_eventemitter`): timestamps use `std::time::SystemTime`.
+  `Event`'s `Display` prints the creation time as Unix seconds with
+  milliseconds (`1764417600.123`) instead of a UTC date.
+
 ## karyon_jsonrpc 1.5.0, karyon_jsonrpc_macro 1.1.3
 
 ### Added
