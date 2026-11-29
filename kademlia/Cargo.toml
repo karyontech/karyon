@@ -1,7 +1,7 @@
 [package]
 name = "karyon_kademlia"
 description = "Kademlia DHT peer discovery for karyon_p2p in Rust: routing table, lookups from bootstrap peers, and liveness refresh."
-version = "0.4.3"
+version = "0.4.4"
 edition.workspace = true
 homepage.workspace = true
 repository.workspace = true

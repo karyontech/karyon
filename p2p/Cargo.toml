@@ -1,7 +1,7 @@
 [package]
 name = "karyon_p2p"
 description = "A lightweight, extensible, and customizable p2p network stack for Rust: peers over TCP, TLS, or QUIC, key-based peer IDs, custom protocols, and pluggable transports, discovery, and async runtimes (tokio or smol)."
-version = "2.1.2"
+version = "2.1.3"
 edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
