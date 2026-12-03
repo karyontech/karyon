@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use log::{debug, error, info};
@@ -141,6 +142,7 @@ impl Node {
             conn_queue.clone(),
             registry.clone(),
             admit_config,
+            Duration::from_secs(config.send_timeout),
             peer_events.clone(),
             ex.clone(),
         );
@@ -359,12 +361,15 @@ impl Node {
     }
 
     /// Broadcast a message to every connected peer on a given protocol.
+    /// Waits at most `Config::send_timeout` on a peer whose send queue is
+    /// full, then stops that peer.
     pub async fn broadcast(&self, proto_id: &ProtocolID, msg: Vec<u8>) {
         self.peer_pool.broadcast(proto_id, msg).await;
     }
 
     /// Broadcast a message to a specific set of peers on a given protocol.
-    /// Used by Swarm and other layers to scope broadcasts.
+    /// Used by Swarm and other layers to scope broadcasts. Like `broadcast`,
+    /// a peer whose send queue stays full is stopped.
     pub async fn broadcast_to(
         &self,
         proto_id: &ProtocolID,
@@ -376,6 +381,8 @@ impl Node {
 
     /// Send a message to a specific peer on the given protocol.
     /// Returns `PeerNotFound` if the peer is not currently connected.
+    /// Waits at most `Config::send_timeout` for space in the peer's send
+    /// queue, then stops the peer and returns `Error::Timeout`.
     pub async fn send_to(
         &self,
         peer_id: &PeerID,

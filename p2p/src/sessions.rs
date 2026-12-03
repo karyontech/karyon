@@ -12,7 +12,7 @@ use crate::{
     Error, PeerID, Result,
     conn_direction::ConnDirection,
     protocol::ProtocolID,
-    session::{PeerSession, SessionInfo},
+    session::{PeerSessionRef, SessionInfo},
 };
 
 /// `Arc` reference to the `Sessions` table.
@@ -21,7 +21,7 @@ pub(crate) type SessionsRef = Arc<Sessions>;
 /// The running peers, one session per peer id. Owned by the PeerPool,
 /// shared with every protocol's `Broadcaster`.
 pub(crate) struct Sessions {
-    map: RwLock<HashMap<PeerID, PeerSession>>,
+    map: RwLock<HashMap<PeerID, PeerSessionRef>>,
 }
 
 impl Sessions {
@@ -39,8 +39,8 @@ impl Sessions {
     pub(crate) async fn insert(
         &self,
         own_id: &PeerID,
-        session: PeerSession,
-    ) -> Result<Option<PeerSession>> {
+        session: PeerSessionRef,
+    ) -> Result<Option<PeerSessionRef>> {
         let info = session.info.clone();
         let mut map = self.map.write().await;
         if let Some(old) = map.get(&info.id)
@@ -58,7 +58,7 @@ impl Sessions {
 
     /// Removes the session, unless the table holds another connection
     /// under its id. Returns whether it was removed.
-    pub(crate) async fn remove(&self, session: &PeerSession) -> bool {
+    pub(crate) async fn remove(&self, session: &PeerSessionRef) -> bool {
         let mut map = self.map.write().await;
         match map.get(&session.info.id) {
             Some(s) if s.conn_id == session.conn_id => map.remove(&session.info.id).is_some(),
@@ -67,32 +67,31 @@ impl Sessions {
     }
 
     /// Takes every session out of the table.
-    pub(crate) async fn drain(&self) -> Vec<PeerSession> {
+    pub(crate) async fn drain(&self) -> Vec<PeerSessionRef> {
         self.map.write().await.drain().map(|(_, s)| s).collect()
     }
 
-    /// Sends a message to every peer on the given protocol.
+    /// Sends a message to every peer on the given protocol. A peer whose
+    /// send queue stays full for `Config::send_timeout` is stopped.
     pub(crate) async fn broadcast(&self, proto_id: &ProtocolID, msg: Vec<u8>) {
-        for (pid, session) in self.map.read().await.iter() {
+        for session in self.sessions().await {
             if let Err(err) = session.send(proto_id, msg.clone()).await {
-                error!("failed to send msg to {pid}: {err}");
+                error!("failed to send msg to {}: {err}", session.info.id);
             }
         }
     }
 
-    /// Sends a message to the peers in `targets` on the given protocol.
+    /// Sends a message to the peers in `targets` on the given protocol,
+    /// like `broadcast`.
     pub(crate) async fn broadcast_to(
         &self,
         proto_id: &ProtocolID,
         msg: Vec<u8>,
         targets: &HashSet<PeerID>,
     ) {
-        for (pid, session) in self.map.read().await.iter() {
-            if !targets.contains(pid) {
-                continue;
-            }
+        for session in self.sessions_by(|pid| targets.contains(pid)).await {
             if let Err(err) = session.send(proto_id, msg.clone()).await {
-                error!("failed to send msg to {pid}: {err}");
+                error!("failed to send msg to {}: {err}", session.info.id);
             }
         }
     }
@@ -105,11 +104,32 @@ impl Sessions {
         proto_id: &ProtocolID,
         msg: Vec<u8>,
     ) -> Result<()> {
-        let map = self.map.read().await;
-        let session = map
+        // Take the session out, so the send never waits under the lock.
+        let session = self
+            .map
+            .read()
+            .await
             .get(peer_id)
+            .cloned()
             .ok_or_else(|| Error::PeerNotFound(peer_id.to_string()))?;
         session.send(proto_id, msg).await
+    }
+
+    /// All sessions, taken out of the table. Sends go through these, never
+    /// under the lock, so a slow peer cannot block `insert` and `remove`.
+    async fn sessions(&self) -> Vec<PeerSessionRef> {
+        self.map.read().await.values().cloned().collect()
+    }
+
+    /// The sessions whose id `keep` accepts, like `sessions`.
+    async fn sessions_by(&self, keep: impl Fn(&PeerID) -> bool) -> Vec<PeerSessionRef> {
+        self.map
+            .read()
+            .await
+            .iter()
+            .filter(|(pid, _)| keep(pid))
+            .map(|(_, s)| s.clone())
+            .collect()
     }
 
     /// The protocols negotiated with a peer.
