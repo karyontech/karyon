@@ -22,7 +22,7 @@ use crate::{
     peer_events::PeerEventsRef,
     protocol::{Broadcaster, ProtocolID, ProtocolRegistryRef},
     queued_conn::{ConnQueueRef, Incoming},
-    session::PeerSession,
+    session::{PeerSession, PeerSessionRef},
     sessions::{Sessions, SessionsRef},
 };
 
@@ -60,6 +60,9 @@ pub(crate) struct PeerPool {
     executor: Executor,
 
     config: AdmitConfig,
+
+    /// See `Config::send_timeout`.
+    send_timeout: Duration,
 }
 
 impl PeerPool {
@@ -69,6 +72,7 @@ impl PeerPool {
         conn_queue: ConnQueueRef,
         registry: ProtocolRegistryRef,
         config: AdmitConfig,
+        send_timeout: Duration,
         events: PeerEventsRef,
         executor: Executor,
     ) -> PeerPoolRef {
@@ -82,6 +86,7 @@ impl PeerPool {
             task_group: TaskGroup::with_executor(executor.clone()),
             executor,
             config,
+            send_timeout,
         })
     }
 
@@ -216,7 +221,8 @@ impl PeerPool {
         let pid = info.id.clone();
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let session = PeerSession::new(info, conn, conn_id, conn_key, slot, self.executor.clone())?;
+        let ex = self.executor.clone();
+        let session = PeerSession::new(info, conn, conn_id, conn_key, self.send_timeout, ex)?;
 
         let replaced = match self.sessions.insert(&self.id, session.clone()).await {
             Ok(replaced) => replaced,
@@ -238,12 +244,14 @@ impl PeerPool {
             let setup_timeout = Duration::from_secs(self.config.handshake_timeout);
             async move { session.run(protocols, broadcaster, setup_timeout).await }
         };
+        // The slot is freed once the session is removed.
         let on_end = {
             let this = self.clone();
             |result: TaskResult<Result<()>>| async move {
                 if let TaskResult::Completed(_) = result {
                     this.remove_session(session).await;
                 }
+                drop(slot);
             }
         };
         self.task_group.spawn_then(run, on_end);
@@ -264,7 +272,7 @@ impl PeerPool {
     /// Called once the session's `run` returns. Stops the session and removes
     /// it, unless the pool holds another connection under this id (this
     /// one was replaced and already stopped).
-    async fn remove_session(&self, session: PeerSession) {
+    async fn remove_session(&self, session: PeerSessionRef) {
         if self.sessions.remove(&session).await {
             let pid = &session.info.id;
             session.stop().await;

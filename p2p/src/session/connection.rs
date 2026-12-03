@@ -1,11 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
 use log::debug;
 
-use karyon_core::async_util::{AsyncQueue, AsyncQueueRef, TaskGroup, TaskResult};
+use karyon_core::{
+    async_runtime::Executor,
+    async_util::{AsyncQueue, AsyncQueueRef, TaskGroup, TaskResult},
+};
 use karyon_net::{FramedReader, FramedWriter};
 
 #[cfg(feature = "quic")]
@@ -35,22 +40,33 @@ pub(crate) type WireRef = Arc<dyn Wire>;
 /// stream-mux (QUIC) framing from the layers above.
 #[async_trait]
 pub(crate) trait Wire: Send + Sync {
-    /// Send pre-encoded payload bytes for `proto_id`.
+    /// Send pre-encoded payload bytes for `proto_id`. Waits while the
+    /// send queue is full.
     async fn send(&self, proto_id: &ProtocolID, payload: Vec<u8>) -> Result<()>;
+    /// Like `send`, but waits at most `timeout` for space in the send
+    /// queue, then returns `Error::Timeout`.
+    async fn send_with_timeout(
+        &self,
+        proto_id: &ProtocolID,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<()>;
     /// Pop the next event for `proto_id`. Blocks until a message
     /// arrives or shutdown is broadcast.
     async fn recv(&self, proto_id: &ProtocolID) -> Result<ProtocolEvent>;
     /// Graceful close. Pushes Shutdown to every recv queue and signals
-    /// the wire (transport-specific).
+    /// the wire (transport-specific). Waits while a queue is full.
     async fn shutdown(&self) -> Result<()>;
+    /// Like `shutdown`, but gives up after `timeout`. The session's tasks
+    /// are cancelled right after, so a skipped queue does not matter.
+    async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<()>;
+    /// Waits until the connection closes and returns why: a read error,
+    /// a bad message, or the remote's Shutdown.
+    async fn closed(&self) -> Error;
     /// Opens what must be opened with the remote before the protocols
     /// run, and starts its reader and writer tasks. Called once by
-    /// `Peer::run`. Only QUIC has such a step.
-    async fn setup(
-        &self,
-        _task_group: &TaskGroup,
-        _stop_reason_tx: Sender<Result<()>>,
-    ) -> Result<()> {
+    /// `PeerSession::run`. Only QUIC has such a step.
+    async fn setup(&self, _task_group: &TaskGroup) -> Result<()> {
         Ok(())
     }
 }
@@ -65,15 +81,14 @@ pub(crate) fn from_queued(
     queued: QueuedConn,
     negotiated: &HashSet<ProtocolID>,
     task_group: &TaskGroup,
-    stop_reason_tx: Sender<Result<()>>,
 ) -> Result<WireRef> {
     #[cfg(feature = "quic")]
     if queued.quic_conn.is_some() {
-        let conn = MuxConnection::from_queued(queued, negotiated)?;
+        let conn = MuxConnection::from_queued(queued, negotiated, task_group)?;
         return Ok(Arc::new(conn) as WireRef);
     }
 
-    let conn = SingleConnection::from_queued(queued, negotiated, task_group, stop_reason_tx);
+    let conn = SingleConnection::from_queued(queued, negotiated, task_group);
     Ok(Arc::new(conn))
 }
 
@@ -82,6 +97,9 @@ pub(crate) fn from_queued(
 pub(crate) struct SingleConnection {
     send_queue: AsyncQueueRef<PeerNetMsg>,
     recv_queues: HashMap<ProtocolID, AsyncQueueRef<ProtocolEvent>>,
+    executor: Executor,
+    /// The reader sends why the connection closed; see `Wire::closed`.
+    closed_rx: Receiver<Error>,
 }
 
 impl SingleConnection {
@@ -90,22 +108,20 @@ impl SingleConnection {
         queued: QueuedConn,
         negotiated: &HashSet<ProtocolID>,
         task_group: &TaskGroup,
-        stop_reason_tx: Sender<Result<()>>,
     ) -> Self {
         let send_queue = AsyncQueue::new(SEND_QUEUE_SIZE);
         let recv_queues = build_recv_queues(negotiated);
+        let (closed_tx, closed_rx) = async_channel::bounded(1);
 
         spawn_writer_task(task_group, queued.writer, send_queue.clone());
-        spawn_demux_reader(
-            task_group,
-            queued.reader,
-            recv_queues.clone(),
-            stop_reason_tx,
-        );
+        let reader = demux_reader(queued.reader, recv_queues.clone());
+        spawn_reader(task_group, reader, closed_tx);
 
         Self {
             send_queue,
             recv_queues,
+            executor: task_group.executor().clone(),
+            closed_rx,
         }
     }
 }
@@ -113,13 +129,21 @@ impl SingleConnection {
 #[async_trait]
 impl Wire for SingleConnection {
     async fn send(&self, proto_id: &ProtocolID, payload: Vec<u8>) -> Result<()> {
-        let proto_msg = ProtocolMsg {
-            protocol_id: proto_id.clone(),
-            payload,
-        };
-        let net_msg = PeerNetMsg::new(PeerNetCmd::Protocol, &proto_msg)?;
-        self.send_queue.push(net_msg).await;
+        let msg = protocol_msg(proto_id, payload)?;
+        self.send_queue.push(msg).await;
         Ok(())
+    }
+
+    async fn send_with_timeout(
+        &self,
+        proto_id: &ProtocolID,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.executor
+            .timeout(timeout, self.send(proto_id, payload))
+            .await
+            .map_err(|_| Error::Timeout)?
     }
 
     async fn recv(&self, proto_id: &ProtocolID) -> Result<ProtocolEvent> {
@@ -135,6 +159,19 @@ impl Wire for SingleConnection {
         broadcast_shutdown(&self.recv_queues).await;
         Ok(())
     }
+
+    async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<()> {
+        // Best effort: a full queue means the peer is not reading anyway.
+        let _ = self.executor.timeout(timeout, self.shutdown()).await;
+        Ok(())
+    }
+
+    async fn closed(&self) -> Error {
+        match self.closed_rx.recv().await {
+            Ok(err) => err,
+            Err(err) => err.into(),
+        }
+    }
 }
 
 /// QUIC path: one stream per protocol, each with its own writer task.
@@ -145,6 +182,10 @@ pub(crate) struct MuxConnection {
     recv_queues: HashMap<ProtocolID, AsyncQueueRef<ProtocolEvent>>,
     quic_conn: QuicConn,
     direction: ConnDirection,
+    executor: Executor,
+    /// Given to each stream reader in `setup`; see `Wire::closed`.
+    closed_tx: Sender<Error>,
+    closed_rx: Receiver<Error>,
 }
 
 #[cfg(feature = "quic")]
@@ -154,6 +195,7 @@ impl MuxConnection {
     pub(crate) fn from_queued(
         queued: QueuedConn,
         negotiated: &HashSet<ProtocolID>,
+        task_group: &TaskGroup,
     ) -> Result<Self> {
         let quic_conn = queued
             .quic_conn
@@ -164,11 +206,16 @@ impl MuxConnection {
             .map(|id| (id.clone(), AsyncQueue::new(SEND_QUEUE_SIZE)))
             .collect();
 
+        let (closed_tx, closed_rx) = async_channel::bounded(1);
+
         Ok(Self {
             send_queues,
             recv_queues: build_recv_queues(negotiated),
             quic_conn,
             direction: queued.direction,
+            executor: task_group.executor().clone(),
+            closed_tx,
+            closed_rx,
         })
     }
 }
@@ -177,18 +224,25 @@ impl MuxConnection {
 #[async_trait]
 impl Wire for MuxConnection {
     async fn send(&self, proto_id: &ProtocolID, payload: Vec<u8>) -> Result<()> {
-        let proto_msg = ProtocolMsg {
-            protocol_id: proto_id.clone(),
-            payload,
-        };
-        let net_msg = PeerNetMsg::new(PeerNetCmd::Protocol, &proto_msg)?;
-        match self.send_queues.get(proto_id) {
-            Some(q) => {
-                q.push(net_msg).await;
-                Ok(())
-            }
-            None => Err(Error::UnsupportedProtocol(proto_id.clone())),
-        }
+        let q = self
+            .send_queues
+            .get(proto_id)
+            .ok_or_else(|| Error::UnsupportedProtocol(proto_id.clone()))?;
+        let msg = protocol_msg(proto_id, payload)?;
+        q.push(msg).await;
+        Ok(())
+    }
+
+    async fn send_with_timeout(
+        &self,
+        proto_id: &ProtocolID,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.executor
+            .timeout(timeout, self.send(proto_id, payload))
+            .await
+            .map_err(|_| Error::Timeout)?
     }
 
     async fn recv(&self, proto_id: &ProtocolID) -> Result<ProtocolEvent> {
@@ -204,13 +258,22 @@ impl Wire for MuxConnection {
         Ok(())
     }
 
+    async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<()> {
+        // Best effort: a full queue means its protocol is not reading.
+        let _ = self.executor.timeout(timeout, self.shutdown()).await;
+        Ok(())
+    }
+
+    async fn closed(&self) -> Error {
+        match self.closed_rx.recv().await {
+            Ok(err) => err,
+            Err(err) => err.into(),
+        }
+    }
+
     /// Open / accept one QUIC stream per negotiated protocol and spawn a
     /// reader and a writer task for each.
-    async fn setup(
-        &self,
-        task_group: &TaskGroup,
-        stop_reason_tx: Sender<Result<()>>,
-    ) -> Result<()> {
+    async fn setup(&self, task_group: &TaskGroup) -> Result<()> {
         let negotiated: HashSet<ProtocolID> = self.send_queues.keys().cloned().collect();
         let streams = setup_quic_streams(&self.quic_conn, &self.direction, &negotiated).await?;
 
@@ -224,12 +287,8 @@ impl Wire for MuxConnection {
                 continue;
             };
             spawn_writer_task(task_group, stream.writer, q_send.clone());
-            spawn_quic_reader(
-                task_group,
-                stream.reader,
-                q_recv.clone(),
-                stop_reason_tx.clone(),
-            );
+            let reader = quic_reader(stream.reader, q_recv.clone());
+            spawn_reader(task_group, reader, self.closed_tx.clone());
         }
         Ok(())
     }
@@ -266,118 +325,69 @@ fn spawn_writer_task(
     );
 }
 
-/// Spawn the single-pipe reader task. Reads `PeerNetMsg`s, routes
-/// `Protocol` payloads into the matching recv queue, signals the peer
-/// via `stop_reason_tx` on Shutdown / error.
-fn spawn_demux_reader(
-    task_group: &TaskGroup,
-    mut reader: FramedReader<PeerNetMsgCodec>,
-    recv_queues: HashMap<ProtocolID, AsyncQueueRef<ProtocolEvent>>,
-    stop_reason_tx: Sender<Result<()>>,
-) {
-    task_group.spawn_then(
-        async move {
-            loop {
-                let msg = match reader.recv_msg().await {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = stop_reason_tx.try_send(Err(e.into()));
-                        break;
-                    }
-                };
-                match msg.header.command {
-                    PeerNetCmd::Protocol => {
-                        let proto_msg: ProtocolMsg = match decode(&msg.payload) {
-                            Ok((m, _)) => m,
-                            Err(e) => {
-                                let _ = stop_reason_tx.try_send(Err(e));
-                                break;
-                            }
-                        };
-                        match recv_queues.get(&proto_msg.protocol_id) {
-                            Some(q) => {
-                                q.push(ProtocolEvent::Message(proto_msg.payload)).await;
-                            }
-                            None => {
-                                // Not negotiated with this peer.
-                                let id = proto_msg.protocol_id;
-                                let _ =
-                                    stop_reason_tx.try_send(Err(Error::UnsupportedProtocol(id)));
-                                break;
-                            }
-                        }
-                    }
-                    PeerNetCmd::Shutdown => {
-                        let _ = stop_reason_tx.try_send(Err(Error::PeerShutdown));
-                        break;
-                    }
-                    command => {
-                        let _ = stop_reason_tx.try_send(Err(Error::InvalidMsg(format!(
-                            "Unexpected msg {command:?}"
-                        ))));
-                        break;
-                    }
-                }
-            }
-            Ok::<(), Error>(())
-        },
-        |res: TaskResult<Result<()>>| async move {
-            debug!("Peer reader task ended: {res}");
-        },
-    );
+/// Spawn a reader task. The error it ends with is why the connection
+/// closed: it goes to `closed_tx` for `Wire::closed`.
+fn spawn_reader<F>(task_group: &TaskGroup, reader: F, closed_tx: Sender<Error>)
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    task_group.spawn_then(reader, |res: TaskResult<Result<()>>| async move {
+        debug!("Peer reader task ended: {res}");
+        if let TaskResult::Completed(Err(err)) = res {
+            let _ = closed_tx.try_send(err);
+        }
+    });
 }
 
-/// Spawn a per-stream QUIC reader task. The stream is already keyed
-/// by protocol id, so messages go straight into `recv_queue`. Signals
-/// the peer via `stop_reason_tx` on Shutdown / error, like the TCP reader.
+/// The single-pipe reader. Reads `PeerNetMsg`s and routes `Protocol`
+/// payloads into the matching recv queue. Ends with a read error,
+/// Shutdown or a protocol violation.
+async fn demux_reader(
+    mut reader: FramedReader<PeerNetMsgCodec>,
+    recv_queues: HashMap<ProtocolID, AsyncQueueRef<ProtocolEvent>>,
+) -> Result<()> {
+    loop {
+        let msg = reader.recv_msg().await?;
+        match msg.header.command {
+            PeerNetCmd::Protocol => {
+                let (proto_msg, _): (ProtocolMsg, _) = decode(&msg.payload)?;
+                let Some(q) = recv_queues.get(&proto_msg.protocol_id) else {
+                    // Not negotiated with this peer.
+                    return Err(Error::UnsupportedProtocol(proto_msg.protocol_id));
+                };
+                q.push(ProtocolEvent::Message(proto_msg.payload)).await;
+            }
+            PeerNetCmd::Shutdown => return Err(Error::PeerShutdown),
+            command => {
+                return Err(Error::InvalidMsg(format!("Unexpected msg {command:?}")));
+            }
+        }
+    }
+}
+
+/// A per-stream QUIC reader. The stream is already keyed by protocol
+/// id, so messages go straight into `recv_queue`. Ends like the TCP
+/// reader.
 #[cfg(feature = "quic")]
-fn spawn_quic_reader(
-    task_group: &TaskGroup,
+async fn quic_reader(
     mut reader: FramedReader<PeerNetMsgCodec>,
     recv_queue: AsyncQueueRef<ProtocolEvent>,
-    stop_reason_tx: Sender<Result<()>>,
-) {
-    task_group.spawn_then(
-        async move {
-            loop {
-                let msg = match reader.recv_msg().await {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = stop_reason_tx.try_send(Err(e.into()));
-                        break;
-                    }
-                };
-                match msg.header.command {
-                    PeerNetCmd::Protocol => {
-                        let proto_msg: ProtocolMsg = match decode(&msg.payload) {
-                            Ok((m, _)) => m,
-                            Err(e) => {
-                                let _ = stop_reason_tx.try_send(Err(e));
-                                break;
-                            }
-                        };
-                        recv_queue
-                            .push(ProtocolEvent::Message(proto_msg.payload))
-                            .await;
-                    }
-                    PeerNetCmd::Shutdown => {
-                        let _ = stop_reason_tx.try_send(Err(Error::PeerShutdown));
-                        break;
-                    }
-                    command => {
-                        let _ = stop_reason_tx.try_send(Err(Error::InvalidMsg(format!(
-                            "Unexpected msg {command:?}"
-                        ))));
-                        break;
-                    }
-                }
+) -> Result<()> {
+    loop {
+        let msg = reader.recv_msg().await?;
+        match msg.header.command {
+            PeerNetCmd::Protocol => {
+                let (proto_msg, _): (ProtocolMsg, _) = decode(&msg.payload)?;
+                recv_queue
+                    .push(ProtocolEvent::Message(proto_msg.payload))
+                    .await;
             }
-            Ok::<(), Error>(())
-        },
-        |res: TaskResult<Result<()>>| async move {
-            debug!("QUIC stream reader task ended: {res}");
-        },
-    );
+            PeerNetCmd::Shutdown => return Err(Error::PeerShutdown),
+            command => {
+                return Err(Error::InvalidMsg(format!("Unexpected msg {command:?}")));
+            }
+        }
+    }
 }
 
 /// Open / accept one QUIC stream per negotiated protocol and return
@@ -475,4 +485,13 @@ async fn broadcast_shutdown(queues: &HashMap<ProtocolID, AsyncQueueRef<ProtocolE
     for q in queues.values() {
         q.push(ProtocolEvent::Shutdown).await;
     }
+}
+
+/// Wrap `payload` in a `Protocol` `PeerNetMsg` for `proto_id`.
+fn protocol_msg(proto_id: &ProtocolID, payload: Vec<u8>) -> Result<PeerNetMsg> {
+    let proto_msg = ProtocolMsg {
+        protocol_id: proto_id.clone(),
+        payload,
+    };
+    PeerNetMsg::new(PeerNetCmd::Protocol, &proto_msg)
 }

@@ -68,6 +68,9 @@ pub struct Config {
     /// Timeout duration for receiving the pong message corresponding to the
     /// sent ping message, in seconds.
     pub ping_timeout: u64,
+    /// Max time a send waits for space in a peer's full send queue, in
+    /// seconds. A peer whose queue stays full this long is stopped.
+    pub send_timeout: u64,
     /// The maximum number of retries for outbound connection establishment.
     pub max_connect_retries: usize,
 
@@ -109,6 +112,7 @@ impl Default for Config {
             handshake_timeout: 4,
             ping_interval: 20,
             ping_timeout: 2,
+            send_timeout: 5,
 
             listen_endpoints: vec![],
             dial_peers: vec![],
@@ -179,6 +183,12 @@ impl ConfigBuilder {
     /// See `Config::ping_timeout`, in seconds.
     pub fn with_ping_timeout(mut self, value: u64) -> Self {
         self.config.ping_timeout = value;
+        self
+    }
+
+    /// See `Config::send_timeout`, in seconds.
+    pub fn with_send_timeout(mut self, value: u64) -> Self {
+        self.config.send_timeout = value;
         self
     }
 

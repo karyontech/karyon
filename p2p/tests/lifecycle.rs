@@ -1,6 +1,6 @@
 mod shared;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 
@@ -86,6 +86,27 @@ impl Protocol for Reporter {
 
     fn id() -> ProtocolID {
         REPORT.into()
+    }
+}
+
+const STALL: &str = "STALL";
+
+/// Never reads, so its recv queue fills and the wire stops reading.
+struct Stall;
+
+#[async_trait]
+impl Protocol for Stall {
+    async fn start(self: Arc<Self>) -> Result<(), Error> {
+        pending::<()>().await;
+        Ok(())
+    }
+
+    fn version() -> Result<Version, Error> {
+        "0.1.0".parse()
+    }
+
+    fn id() -> ProtocolID {
+        STALL.into()
     }
 }
 
@@ -532,6 +553,46 @@ fn session_info_matches_connection() {
 
         let set = node_a.peer_protocol_set(node_b.peer_id()).await;
         assert_eq!(set.as_ref(), Some(&info_a.negotiated));
+
+        node_b.shutdown().await;
+        node_a.shutdown().await;
+    });
+}
+
+/// A peer that stops reading is dropped once its send queue is full, and
+/// broadcasts keep returning instead of waiting on it.
+#[test]
+fn stalled_peer_is_dropped_and_broadcast_returns() {
+    run_test_with_executor(60, |ex| async move {
+        let port = free_port();
+        let config = Config {
+            listen_endpoints: vec![tcp(port)],
+            send_timeout: 1,
+            ..Default::default()
+        };
+        let node_a = create_node(config, ex.clone());
+        node_a.attach_protocol(|_| Stall).await.unwrap();
+        node_a.run().await.unwrap();
+
+        let config = Config {
+            dial_peers: vec![tcp(port)],
+            ..Default::default()
+        };
+        let node_b = create_node(config, ex.clone());
+        node_b.attach_protocol(|_| Stall).await.unwrap();
+        node_b.run().await.unwrap();
+        wait_peers(&node_a, 1, 15).await;
+
+        // Fills B's recv queue, both socket buffers, then A's send queue.
+        let payload = vec![0u8; 64 * 1024];
+        let flood = async {
+            while node_a.peers().await > 0 {
+                node_a.broadcast(&STALL.into(), payload.clone()).await;
+            }
+        };
+        timeout(Duration::from_secs(30), flood)
+            .await
+            .expect("A drops the stalled peer");
 
         node_b.shutdown().await;
         node_a.shutdown().await;
