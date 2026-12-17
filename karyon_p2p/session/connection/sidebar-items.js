@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["RECV_QUEUE_SIZE","SEND_QUEUE_SIZE"],"fn":["broadcast_shutdown","build_recv_queues","demux_reader","from_queued","protocol_msg","quic_reader","setup_quic_streams","spawn_reader","spawn_writer_task"],"struct":["MuxConnection","MuxStream","SingleConnection"],"trait":["Wire"],"type":["WireRef"]};
