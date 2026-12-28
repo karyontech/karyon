@@ -1,0 +1,2 @@
+window.ALL_CRATES = [{"c":"karyon_async_rustls"},{"c":"karyon_core"},{"c":"karyon_eventemitter"},{"c":"karyon_eventemitter_macro"},{"c":"karyon_jsonrpc"},{"c":"karyon_jsonrpc_macro"},{"c":"karyon_kademlia"},{"c":"karyon_net"},{"c":"karyon_p2p"},{"c":"karyon_stun"},{"c":"karyon_swarm"}];
+//{"start":21,"fragment_lengths":[27,20,28,34,23,29,24,19,19,20,21]}
